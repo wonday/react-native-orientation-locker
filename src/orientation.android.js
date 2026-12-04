@@ -8,8 +8,39 @@
 
 "use strict";
 const OrientationNative = require("react-native").NativeModules.Orientation;
-const { NativeEventEmitter } = require("react-native");
+const { NativeEventEmitter, Platform } = require("react-native");
 let LocalEventEmitter;
+
+// Before RN 0.65, NativeEventEmitter only forwarded addListener/removeListeners
+// to the native module on iOS, not Android.
+function needsManualAndroidListenerForwarding() {
+  const rnVersion = Platform.constants && Platform.constants.reactNativeVersion;
+  return Boolean(rnVersion && rnVersion.major === 0 && rnVersion.minor < 65);
+}
+
+function addNativeListener(eventName, handler) {
+  LocalEventEmitter =
+    LocalEventEmitter ?? new NativeEventEmitter(OrientationNative);
+  const manual = needsManualAndroidListenerForwarding();
+  if (manual) {
+    OrientationNative.addListener(eventName);
+  }
+  const subscription = LocalEventEmitter.addListener(eventName, handler);
+  if (!manual) {
+    return subscription;
+  }
+  let removed = false;
+  return {
+    remove: () => {
+      if (removed) {
+        return;
+      }
+      removed = true;
+      subscription.remove();
+      OrientationNative.removeListeners(1);
+    },
+  };
+}
 
 var listeners = {};
 
@@ -88,14 +119,9 @@ export default class Orientation {
 
   static addOrientationListener = (cb) => {
     var key = getKey(cb);
-    LocalEventEmitter =
-      LocalEventEmitter ?? new NativeEventEmitter(OrientationNative);
-    listeners[key] = LocalEventEmitter.addListener(
-      "orientationDidChange",
-      (body) => {
-        cb(body.orientation);
-      }
-    );
+    listeners[key] = addNativeListener("orientationDidChange", (body) => {
+      cb(body.orientation);
+    });
   };
 
   static removeOrientationListener = (cb) => {
@@ -109,14 +135,9 @@ export default class Orientation {
 
   static addDeviceOrientationListener = (cb) => {
     var key = getKey(cb);
-    LocalEventEmitter =
-      LocalEventEmitter ?? new NativeEventEmitter(OrientationNative);
-    listeners[key] = LocalEventEmitter.addListener(
-      "deviceOrientationDidChange",
-      (body) => {
-        cb(body.deviceOrientation);
-      }
-    );
+    listeners[key] = addNativeListener("deviceOrientationDidChange", (body) => {
+      cb(body.deviceOrientation);
+    });
   };
 
   static removeDeviceOrientationListener = (cb) => {
@@ -130,9 +151,7 @@ export default class Orientation {
 
   static addLockListener = (cb) => {
     var key = getKey(cb);
-    LocalEventEmitter =
-      LocalEventEmitter ?? new NativeEventEmitter(OrientationNative);
-    listeners[key] = LocalEventEmitter.addListener("lockDidChange", (body) => {
+    listeners[key] = addNativeListener("lockDidChange", (body) => {
       cb(body.orientation);
     });
   };

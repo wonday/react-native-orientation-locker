@@ -249,15 +249,7 @@ public class MainActivity extends ReactActivity {
 }
 ```
 
-Add following to MainApplication.java
-
-```diff
-+import org.wonday.orientation.OrientationActivityLifecycle;
-  @Override
-  public void onCreate() {
-+    registerActivityLifecycleCallbacks(OrientationActivityLifecycle.getInstance());
-  }
-```
+`OrientationModule` now manages its own lifecycle through React Native's `LifecycleEventListener`, so registering `OrientationActivityLifecycle` in `MainApplication.java` is no longer required (existing registrations remain harmless no-ops).
 
 ## Usage
 
