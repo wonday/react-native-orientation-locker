@@ -33,18 +33,24 @@ import com.facebook.react.bridge.WritableMap;
 import com.facebook.react.common.ReactConstants;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import javax.annotation.Nullable;
 
-public class OrientationModule extends ReactContextBaseJavaModule implements OrientationListeners {
+public class OrientationModule extends ReactContextBaseJavaModule implements LifecycleEventListener {
 
     final BroadcastReceiver mReceiver;
     final OrientationEventListener mOrientationListener;
     final ReactApplicationContext ctx;
+    private final Object sensorLock = new Object();
+    private final List<Callback> pendingDeviceOrientationCallbacks = new ArrayList<>();
     private boolean isLocked = false;
+    private boolean isHostResumed = false;
     private boolean isConfigurationChangeReceiverRegistered = false;
+    private int listenerCount = 0;
     private String lastOrientationValue = "";
     private String lastDeviceOrientationValue = "";
 
@@ -87,6 +93,20 @@ public class OrientationModule extends ReactContextBaseJavaModule implements Ori
                     }
                 }
 
+                List<Callback> callbacksToInvoke = null;
+                synchronized (sensorLock) {
+                    if (!pendingDeviceOrientationCallbacks.isEmpty()) {
+                        callbacksToInvoke = new ArrayList<>(pendingDeviceOrientationCallbacks);
+                        pendingDeviceOrientationCallbacks.clear();
+                        updateSensorStateLocked();
+                    }
+                }
+                if (callbacksToInvoke != null) {
+                    for (Callback cb : callbacksToInvoke) {
+                        cb.invoke(deviceOrientationValue);
+                    }
+                }
+
                 String orientationValue = getCurrentOrientation();
                 if (!lastOrientationValue.equals(orientationValue)) {
                     lastOrientationValue = orientationValue;
@@ -105,14 +125,6 @@ public class OrientationModule extends ReactContextBaseJavaModule implements Ori
                 return;
             }
         };
-
-        if (mOrientationListener.canDetectOrientation()) {
-           FLog.d(ReactConstants.TAG, "orientation detect enabled.");
-           mOrientationListener.enable();
-        } else {
-           FLog.d(ReactConstants.TAG, "orientation detect disabled.");
-           mOrientationListener.disable();
-        }
 
         mReceiver = new BroadcastReceiver() {
             @Override
@@ -133,7 +145,7 @@ public class OrientationModule extends ReactContextBaseJavaModule implements Ori
 
             }
         };
-        OrientationActivityLifecycle.getInstance().registerListeners(this);
+        reactContext.addLifecycleEventListener(this);
     }
 
     @Override
@@ -166,7 +178,20 @@ public class OrientationModule extends ReactContextBaseJavaModule implements Ori
 
     @ReactMethod
     public void getDeviceOrientation(Callback callback) {
-        callback.invoke(lastDeviceOrientationValue);
+        String immediateValue = null;
+        boolean invokeNow = false;
+        synchronized (sensorLock) {
+            if (isHostResumed && listenerCount == 0 && mOrientationListener.canDetectOrientation()) {
+                pendingDeviceOrientationCallbacks.add(callback);
+                updateSensorStateLocked();
+            } else {
+                immediateValue = lastDeviceOrientationValue;
+                invokeNow = true;
+            }
+        }
+        if (invokeNow) {
+            callback.invoke(immediateValue);
+        }
     }
 
     @ReactMethod
@@ -351,55 +376,109 @@ public class OrientationModule extends ReactContextBaseJavaModule implements Ori
         return constants;
     }
 
-    @Override
-    public void start() {
-        FLog.i(ReactConstants.TAG, "orientation detect enabled.");
-        mOrientationListener.enable();
-        compatRegisterReceiver(ctx, mReceiver, new IntentFilter("onConfigurationChanged"), false);
-        isConfigurationChangeReceiverRegistered = true;
-    }
-
-    @Override
-    public void stop() {
-        FLog.d(ReactConstants.TAG, "orientation detect disabled.");
-        mOrientationListener.disable();
-        try {
-            if (isConfigurationChangeReceiverRegistered) {
+    // Keep the accelerometer unregistered when backgrounded or with zero JS listeners so
+    // OrientationEventListener does not flood the main thread with sensor and display IPC callbacks.
+    private void updateSensorStateLocked() {
+        boolean shouldListen = isHostResumed && listenerCount > 0;
+        boolean shouldEnableSensor =
+                isHostResumed && (listenerCount > 0 || !pendingDeviceOrientationCallbacks.isEmpty());
+        if (shouldEnableSensor) {
+            mOrientationListener.enable();
+        } else {
+            mOrientationListener.disable();
+        }
+        if (shouldListen) {
+            if (!isConfigurationChangeReceiverRegistered) {
+                compatRegisterReceiver(ctx, mReceiver, new IntentFilter("onConfigurationChanged"), false);
+                isConfigurationChangeReceiverRegistered = true;
+            }
+        } else if (isConfigurationChangeReceiverRegistered) {
+            try {
                 ctx.unregisterReceiver(mReceiver);
-                isConfigurationChangeReceiverRegistered = false;
+            } catch (Exception e) {
+                FLog.w(ReactConstants.TAG, "Receiver already unregistered", e);
             }
-        } catch (Exception e) {
-           FLog.w(ReactConstants.TAG, "Receiver already unregistered", e);
+            isConfigurationChangeReceiverRegistered = false;
+        }
+    }
+
+    private List<Callback> drainPendingDeviceOrientationCallbacksLocked() {
+        if (pendingDeviceOrientationCallbacks.isEmpty()) {
+            return null;
+        }
+        List<Callback> callbacks = new ArrayList<>(pendingDeviceOrientationCallbacks);
+        pendingDeviceOrientationCallbacks.clear();
+        return callbacks;
+    }
+
+    @Override
+    public void onHostResume() {
+        synchronized (sensorLock) {
+            isHostResumed = true;
+            updateSensorStateLocked();
         }
     }
 
     @Override
-    public void release() {
-        FLog.d(ReactConstants.TAG, "orientation detect disabled.");
-        mOrientationListener.disable();
-
-        final Activity activity = getCurrentActivity();
-        if (activity == null) return;
-        try
-        {
-            if (isConfigurationChangeReceiverRegistered) {
-                activity.unregisterReceiver(mReceiver);
-                isConfigurationChangeReceiverRegistered = false;
+    public void onHostPause() {
+        List<Callback> callbacks;
+        String value;
+        synchronized (sensorLock) {
+            isHostResumed = false;
+            callbacks = drainPendingDeviceOrientationCallbacksLocked();
+            value = lastDeviceOrientationValue;
+            updateSensorStateLocked();
+        }
+        if (callbacks != null) {
+            for (Callback cb : callbacks) {
+                cb.invoke(value);
             }
         }
-        catch (Exception e) {
-            FLog.w(ReactConstants.TAG, "Receiver already unregistered", e);
+    }
+
+    @Override
+    public void onHostDestroy() {
+        List<Callback> callbacks;
+        String value;
+        synchronized (sensorLock) {
+            isHostResumed = false;
+            callbacks = drainPendingDeviceOrientationCallbacksLocked();
+            value = lastDeviceOrientationValue;
+            updateSensorStateLocked();
         }
+        if (callbacks != null) {
+            for (Callback cb : callbacks) {
+                cb.invoke(value);
+            }
+        }
+    }
+
+    @Override
+    public void invalidate() {
+        ctx.removeLifecycleEventListener(this);
+        synchronized (sensorLock) {
+            isHostResumed = false;
+            listenerCount = 0;
+            pendingDeviceOrientationCallbacks.clear();
+            updateSensorStateLocked();
+        }
+        super.invalidate();
     }
 
     @ReactMethod
     public void addListener(String eventName) {
-     // Keep: Required for RN built in Event Emitter Calls.
+        synchronized (sensorLock) {
+            listenerCount++;
+            updateSensorStateLocked();
+        }
     }
 
     @ReactMethod
     public void removeListeners(Integer count) {
-     // Keep: Required for RN built in Event Emitter Calls.
+        synchronized (sensorLock) {
+            listenerCount = Math.max(0, listenerCount - count);
+            updateSensorStateLocked();
+        }
     }
 
     /**
